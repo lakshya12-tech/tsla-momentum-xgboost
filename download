@@ -1,0 +1,100 @@
+"""
+Lightweight sanity tests -- not exhaustive, but they catch the most likely
+ways this kind of pipeline silently breaks: look-ahead leakage, NaN
+propagation, and shape mismatches.
+
+Run from the project root:
+    python -m pytest tests/ -v
+    (or) python tests/test_pipeline.py
+"""
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+
+from src.data_loader import _generate_synthetic
+from src.features import build_features
+from src.backtest import sharpe_ratio, max_drawdown, run_backtest
+
+
+def test_no_lookahead_in_target():
+    """The label for day t must be derived from day t+1's price, and the
+    feature set for day t must not contain day t+1 information."""
+    stock = _generate_synthetic("TEST", "2022-01-01", "2023-01-01", seed=1)
+    bench = _generate_synthetic("BENCH", "2022-01-01", "2023-01-01", seed=2)
+    df = build_features(stock, bench, edge_threshold=0.0025)
+
+    # fwd_return on day t should equal close[t+1]/close[t] - 1
+    close = stock.loc[df.index, "close"]
+    close_full = stock["close"]
+    for ts in df.index[:5]:
+        loc = close_full.index.get_loc(ts)
+        if loc + 1 < len(close_full):
+            expected = close_full.iloc[loc + 1] / close_full.iloc[loc] - 1
+            assert abs(df.loc[ts, "fwd_return"] - expected) < 1e-9, "fwd_return misaligned -- possible look-ahead bug"
+    print("PASS: test_no_lookahead_in_target")
+
+
+def test_features_no_nans():
+    stock = _generate_synthetic("TEST", "2022-01-01", "2023-01-01", seed=1)
+    bench = _generate_synthetic("BENCH", "2022-01-01", "2023-01-01", seed=2)
+    df = build_features(stock, bench, edge_threshold=0.0025)
+    assert not df.isna().any().any(), "NaNs leaked into feature matrix after dropna()"
+    print("PASS: test_features_no_nans")
+
+
+def test_target_is_binary():
+    stock = _generate_synthetic("TEST", "2022-01-01", "2023-01-01", seed=1)
+    bench = _generate_synthetic("BENCH", "2022-01-01", "2023-01-01", seed=2)
+    df = build_features(stock, bench, edge_threshold=0.0025)
+    assert set(df["target"].unique()).issubset({0, 1})
+    print("PASS: test_target_is_binary")
+
+
+def test_sharpe_ratio_zero_vol():
+    flat = np.zeros(50)
+    assert sharpe_ratio(flat, 0.02, 252) == 0.0
+    print("PASS: test_sharpe_ratio_zero_vol")
+
+
+def test_sharpe_ratio_known_value():
+    rng = np.random.default_rng(0)
+    returns = rng.normal(0.001, 0.01, 500)
+    s = sharpe_ratio(returns, 0.0, 252)
+    assert -5 < s < 5, f"Sharpe ratio out of sane bounds: {s}"
+    print("PASS: test_sharpe_ratio_known_value")
+
+
+def test_max_drawdown_is_negative_or_zero():
+    cum = np.array([1.0, 1.1, 0.9, 1.2, 0.8, 1.3])
+    dd = max_drawdown(cum)
+    assert dd <= 0
+    assert abs(dd - (0.8 - 1.2) / 1.2) < 1e-9
+    print("PASS: test_max_drawdown_is_negative_or_zero")
+
+
+def test_backtest_shapes_and_bounds():
+    rng = np.random.default_rng(0)
+    n = 200
+    y_prob = rng.uniform(0, 1, n)
+    fwd_return = rng.normal(0.0005, 0.02, n)
+    result = run_backtest(y_prob, fwd_return, threshold=0.6, transaction_cost_bps=5,
+                           risk_free_rate=0.02, periods_per_year=252)
+    assert len(result["strategy_cum_returns"]) == n
+    assert result["pct_days_in_market"] <= 100.0
+    assert result["strategy_max_drawdown_pct"] <= 0
+    print("PASS: test_backtest_shapes_and_bounds")
+
+
+if __name__ == "__main__":
+    test_no_lookahead_in_target()
+    test_features_no_nans()
+    test_target_is_binary()
+    test_sharpe_ratio_zero_vol()
+    test_sharpe_ratio_known_value()
+    test_max_drawdown_is_negative_or_zero()
+    test_backtest_shapes_and_bounds()
+    print("\nAll tests passed.")

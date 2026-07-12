@@ -1,0 +1,151 @@
+"""
+Feature engineering: builds 25+ technical indicators from OHLCV data plus
+relative-strength features vs. the S&P 500 benchmark.
+
+All indicators are computed strictly from data available up to and
+including day t (no look-ahead), so they are safe to use to predict the
+day t -> t+1 return.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+
+def _rsi(series: pd.Series, window: int = 14) -> pd.Series:
+    delta = series.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1 / window, min_periods=window, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / window, min_periods=window, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    return 100 - (100 / (1 + rs))
+
+
+def _macd(series: pd.Series, fast=12, slow=26, signal=9):
+    ema_fast = series.ewm(span=fast, adjust=False).mean()
+    ema_slow = series.ewm(span=slow, adjust=False).mean()
+    macd_line = ema_fast - ema_slow
+    signal_line = macd_line.ewm(span=signal, adjust=False).mean()
+    hist = macd_line - signal_line
+    return macd_line, signal_line, hist
+
+
+def _bollinger(series: pd.Series, window=20, n_std=2):
+    mid = series.rolling(window).mean()
+    std = series.rolling(window).std()
+    upper = mid + n_std * std
+    lower = mid - n_std * std
+    pct_b = (series - lower) / (upper - lower)
+    bandwidth = (upper - lower) / mid
+    return upper, lower, pct_b, bandwidth
+
+
+def _atr(high, low, close, window=14):
+    prev_close = close.shift(1)
+    tr = pd.concat([
+        high - low,
+        (high - prev_close).abs(),
+        (low - prev_close).abs(),
+    ], axis=1).max(axis=1)
+    return tr.ewm(alpha=1 / window, min_periods=window, adjust=False).mean()
+
+
+def _stochastic(high, low, close, k_window=14, d_window=3):
+    lowest_low = low.rolling(k_window).min()
+    highest_high = high.rolling(k_window).max()
+    pct_k = 100 * (close - lowest_low) / (highest_high - lowest_low)
+    pct_d = pct_k.rolling(d_window).mean()
+    return pct_k, pct_d
+
+
+def _obv(close, volume):
+    direction = np.sign(close.diff()).fillna(0)
+    return (direction * volume).cumsum()
+
+
+def build_features(stock: pd.DataFrame, benchmark: pd.DataFrame, edge_threshold: float) -> pd.DataFrame:
+    """
+    stock, benchmark: DataFrames with columns [open, high, low, close, volume],
+    aligned on the same DatetimeIndex.
+
+    Returns a DataFrame indexed the same way, with feature columns + the
+    target column 'target' (1 if next-day return > edge_threshold else 0)
+    and 'fwd_return' (the actual next-day return, needed for backtesting).
+    """
+    df = pd.DataFrame(index=stock.index)
+    c, h, l, o, v = stock["close"], stock["high"], stock["low"], stock["open"], stock["volume"]
+
+    # --- Returns & momentum -------------------------------------------------
+    df["ret_1d"] = c.pct_change(1)
+    df["ret_3d"] = c.pct_change(3)
+    df["ret_5d"] = c.pct_change(5)
+    df["ret_10d"] = c.pct_change(10)
+    df["ret_20d"] = c.pct_change(20)
+    df["momentum_10"] = c - c.shift(10)
+    df["roc_10"] = c.pct_change(10) * 100
+
+    # --- Moving averages & trend ---------------------------------------------
+    for w in (5, 10, 20, 50):
+        df[f"sma_{w}"] = c.rolling(w).mean()
+        df[f"close_over_sma_{w}"] = c / df[f"sma_{w}"] - 1
+    for w in (12, 26):
+        df[f"ema_{w}"] = c.ewm(span=w, adjust=False).mean()
+    df["sma_5_over_sma_20"] = df["sma_5"] / df["sma_20"] - 1
+
+    # --- MACD -------------------------------------------------------------
+    macd_line, signal_line, hist = _macd(c)
+    df["macd"] = macd_line
+    df["macd_signal"] = signal_line
+    df["macd_hist"] = hist
+
+    # --- RSI ----------------------------------------------------------------
+    df["rsi_14"] = _rsi(c, 14)
+    df["rsi_7"] = _rsi(c, 7)
+
+    # --- Bollinger Bands ------------------------------------------------------
+    upper, lower, pct_b, bandwidth = _bollinger(c)
+    df["bb_pct_b"] = pct_b
+    df["bb_bandwidth"] = bandwidth
+
+    # --- Volatility -----------------------------------------------------------
+    df["atr_14"] = _atr(h, l, c, 14)
+    df["volatility_10"] = df["ret_1d"].rolling(10).std()
+    df["volatility_20"] = df["ret_1d"].rolling(20).std()
+    df["high_low_range"] = (h - l) / c
+
+    # --- Stochastic oscillator -------------------------------------------------
+    pct_k, pct_d = _stochastic(h, l, c)
+    df["stoch_k"] = pct_k
+    df["stoch_d"] = pct_d
+
+    # --- Volume ---------------------------------------------------------------
+    df["volume_change"] = v.pct_change()
+    df["volume_sma_10"] = v.rolling(10).mean()
+    df["volume_ratio"] = v / df["volume_sma_10"]
+    df["obv"] = _obv(c, v)
+    df["obv_change_5"] = df["obv"].pct_change(5)
+
+    # --- Candle structure -------------------------------------------------------
+    df["gap"] = (o - c.shift(1)) / c.shift(1)
+    df["body_pct"] = (c - o) / o
+
+    # --- Relative strength vs S&P 500 --------------------------------------------
+    bc = benchmark["close"]
+    df["bench_ret_1d"] = bc.pct_change(1)
+    df["rel_strength_5d"] = c.pct_change(5) - bc.pct_change(5)
+    df["rel_strength_20d"] = c.pct_change(20) - bc.pct_change(20)
+    df["beta_20d"] = (
+        df["ret_1d"].rolling(20).cov(df["bench_ret_1d"]) / df["bench_ret_1d"].rolling(20).var()
+    )
+
+    # --- Target: next-day return + threshold label -----------------------------
+    df["fwd_return"] = c.shift(-1) / c - 1
+    df["target"] = (df["fwd_return"] > edge_threshold).astype(int)
+
+    df = df.replace([np.inf, -np.inf], np.nan)
+    df = df.dropna()
+    return df
+
+
+FEATURE_COLUMNS = None  # populated at runtime by scripts/run_pipeline.py after build_features()
